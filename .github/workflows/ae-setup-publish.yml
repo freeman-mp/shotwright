@@ -8,7 +8,7 @@ on:
 
 jobs:
   publish:
-    runs-on: ${{ vars.SHOTWRIGHT_WINDOWS_RUNNER || 'windows-latest-8-cores' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -17,113 +17,147 @@ jobs:
 
       - name: Load Shotwright config
         id: config
-        shell: pwsh
+        shell: bash
         run: |
-          $config = Get-Content -Raw .\shotwright-config.json | ConvertFrom-Json
-          "python_version=$($config.tooling.ci.pythonVersion)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "payload_temp_dir_name=$($config.paths.githubRunnerWindows.payloadTempDirName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "setup_build_context_dir_name=$($config.paths.githubRunnerWindows.setupBuildContextDirName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "setup_base_image=$($config.tooling.docker.setupBaseImage)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+
+          config = json.loads(Path("shotwright-config.json").read_text(encoding="utf-8"))
+          print(f"python_version={config['tooling']['ci']['pythonVersion']}")
+          print(f"payload_temp_dir_name={config['paths']['githubRunnerWindows']['payloadTempDirName']}")
+          print(f"setup_build_context_dir_name={config['paths']['githubRunnerWindows']['setupBuildContextDirName']}")
+          print(f"runtime_base_image={config['tooling']['docker']['runtimeBaseImage']}")
+          print(f"setup_base_image={config['tooling']['docker']['setupBaseImage']}")
+          PY
 
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ steps.config.outputs.python_version }}
 
+      - uses: docker/setup-buildx-action@v3
+
       - name: Parse setup versions
         id: versions
-        shell: pwsh
+        shell: bash
         run: |
-          $json = python scripts/install/setup_versions.py
-          $parsed = $json | ConvertFrom-Json
-          "current=$($parsed.current)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "product_id=$($parsed.product_id)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "platform=$($parsed.platform)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "payload_dir_name=$($parsed.payload_dir_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "helper_dir_name=$($parsed.helper_dir_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "ghcr_image=$($parsed.ghcr_image)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          from scripts.install.setup_versions import parse_setup_versions, get_default_config_path
+
+          parsed = parse_setup_versions(get_default_config_path())
+          for source_key, output_key in (
+              ("current", "current"),
+              ("product_id", "product_id"),
+              ("platform", "platform"),
+              ("payload_dir_name", "payload_dir_name"),
+              ("helper_dir_name", "helper_dir_name"),
+              ("ghcr_image", "ghcr_image"),
+          ):
+              print(f"{output_key}={parsed[source_key]}")
+          PY
 
       - name: Login to GHCR
-        shell: pwsh
+        shell: bash
         run: |
-          '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+          echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+
+      - name: Publish runtime base-image cache
+        shell: bash
+        run: |
+          source_image='${{ steps.config.outputs.runtime_base_image }}'
+          source_tag="${source_image##*:}"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          cache_image="ghcr.io/$owner/shotwright/base_image:$source_tag"
+
+          if [ '${{ github.event_name }}' != 'workflow_dispatch' ] && docker manifest inspect "$cache_image" >/dev/null 2>&1; then
+            echo "Base image cache $cache_image already exists; skipping build."
+            exit 0
+          fi
+
+          build_context="$RUNNER_TEMP/base-image-cache"
+          rm -rf "$build_context"
+          mkdir -p "$build_context"
+          printf 'ARG BASE_IMAGE=%s\nFROM ${BASE_IMAGE}\n' "$source_image" > "$build_context/Dockerfile"
+
+          docker buildx build \
+            --platform windows/amd64 \
+            --build-arg BASE_IMAGE="$source_image" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.description=Shotwright Windows runtime base image cache" \
+            --provenance=false \
+            -t "$cache_image" \
+            --push \
+            "$build_context"
+
+          docker manifest inspect "$cache_image" >/dev/null
+          echo "Published runtime base-image cache: $cache_image"
 
       - name: Check if image already exists
         id: check_image
-        shell: pwsh
+        shell: bash
         run: |
-          $imageTag = '${{ steps.versions.outputs.ghcr_image }}'
-          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-            Write-Host "Manual dispatch requested — rebuilding and publishing $imageTag from the Adobe payload."
-            "exists=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            return
-          }
+          image_tag='${{ steps.versions.outputs.ghcr_image }}'
+          if [ '${{ github.event_name }}' = 'workflow_dispatch' ]; then
+            echo "Manual dispatch requested; rebuilding and publishing $image_tag from the Adobe payload."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-          $manifest = docker manifest inspect $imageTag 2>&1
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Image $imageTag already exists in GHCR — skipping build."
-            "exists=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          } else {
-            Write-Host "Image $imageTag not found — will build and publish."
-            "exists=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            $global:LASTEXITCODE = 0
-          }
+          if docker manifest inspect "$image_tag" >/dev/null 2>&1; then
+            echo "Image $image_tag already exists in GHCR; skipping build."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Image $image_tag not found; will build and publish."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Download After Effects payload
         if: steps.check_image.outputs.exists != 'true'
-        shell: pwsh
+        shell: bash
         run: |
-          $payloadRoot = Join-Path $env:RUNNER_TEMP '${{ steps.config.outputs.payload_temp_dir_name }}'
-          python scripts/install/download_after_effects_payload.py `
-            --payload-root $payloadRoot `
-            --product-id '${{ steps.versions.outputs.product_id }}' `
-            --version '${{ steps.versions.outputs.current }}' `
+          payload_root="$RUNNER_TEMP/${{ steps.config.outputs.payload_temp_dir_name }}"
+          python3 scripts/install/download_after_effects_payload.py \
+            --payload-root "$payload_root" \
+            --product-id '${{ steps.versions.outputs.product_id }}' \
+            --version '${{ steps.versions.outputs.current }}' \
             --platform '${{ steps.versions.outputs.platform }}'
-          "PAYLOAD_ROOT=$payloadRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "PAYLOAD_ROOT=$payload_root" >> "$GITHUB_ENV"
 
       - name: Patch helper Setup.exe
         if: steps.check_image.outputs.exists != 'true'
-        shell: pwsh
+        shell: bash
         run: |
-          $platform = '${{ steps.versions.outputs.platform }}'
-          $helperSetup = Join-Path $env:PAYLOAD_ROOT "CreativeCloudHelper_${platform}\HDBox\Setup.exe"
-          python scripts/install/modify_setup_win.py $helperSetup
+          helper_setup="$PAYLOAD_ROOT/${{ steps.versions.outputs.helper_dir_name }}/HDBox/Setup.exe"
+          python3 scripts/install/modify_setup_win.py "$helper_setup"
 
-      - name: Build setup container image
+      - name: Build and push setup container image
         if: steps.check_image.outputs.exists != 'true'
-        shell: pwsh
+        shell: bash
         run: |
-          $buildContext = Join-Path $env:RUNNER_TEMP '${{ steps.config.outputs.setup_build_context_dir_name }}'
-          New-Item -ItemType Directory -Force -Path $buildContext | Out-Null
+          build_context="$RUNNER_TEMP/${{ steps.config.outputs.setup_build_context_dir_name }}"
+          payload_dest="$build_context/payload"
+          rm -rf "$build_context"
+          mkdir -p "$payload_dest"
 
-          $payloadDest = Join-Path $buildContext 'payload'
-          New-Item -ItemType Directory -Force -Path $payloadDest | Out-Null
-          Copy-Item (Join-Path $env:PAYLOAD_ROOT '${{ steps.versions.outputs.payload_dir_name }}') (Join-Path $payloadDest '${{ steps.versions.outputs.payload_dir_name }}') -Recurse
-          Copy-Item (Join-Path $env:PAYLOAD_ROOT '${{ steps.versions.outputs.helper_dir_name }}') (Join-Path $payloadDest '${{ steps.versions.outputs.helper_dir_name }}') -Recurse
+          cp -R "$PAYLOAD_ROOT/${{ steps.versions.outputs.payload_dir_name }}" "$payload_dest/"
+          cp -R "$PAYLOAD_ROOT/${{ steps.versions.outputs.helper_dir_name }}" "$payload_dest/"
+          cp scripts/install/Dockerfile.ae-setup "$build_context/Dockerfile"
 
-          Copy-Item scripts/install/Dockerfile.ae-setup (Join-Path $buildContext 'Dockerfile')
-
-          $imageTag = '${{ steps.versions.outputs.ghcr_image }}'
-          docker build `
-            --build-arg BASE_IMAGE='${{ steps.config.outputs.setup_base_image }}' `
-            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" `
-            --label "org.opencontainers.image.description=After Effects ${{ steps.versions.outputs.current }} installer payload for Shotwright" `
-            -t $imageTag $buildContext
-
-          "IMAGE_TAG=$imageTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Push setup image to GHCR
-        if: steps.check_image.outputs.exists != 'true'
-        shell: pwsh
-        run: |
-          docker push $env:IMAGE_TAG
-          Write-Host "Published $env:IMAGE_TAG"
+          image_tag='${{ steps.versions.outputs.ghcr_image }}'
+          docker buildx build \
+            --platform windows/amd64 \
+            --build-arg BASE_IMAGE='${{ steps.config.outputs.setup_base_image }}' \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.description=After Effects ${{ steps.versions.outputs.current }} installer payload for Shotwright" \
+            --provenance=false \
+            -t "$image_tag" \
+            --push \
+            "$build_context"
+          echo "IMAGE_TAG=$image_tag" >> "$GITHUB_ENV"
 
       - name: Verify setup image is pullable from GHCR
         if: steps.check_image.outputs.exists == 'true' || env.IMAGE_TAG != ''
-        shell: pwsh
+        shell: bash
         run: |
           docker manifest inspect '${{ steps.versions.outputs.ghcr_image }}'
-          if ($LASTEXITCODE -ne 0) {
-            throw "Setup image ${{ steps.versions.outputs.ghcr_image }} is not pullable with the workflow GHCR login."
-          }
-          Write-Host "Verified internal setup image is pullable: ${{ steps.versions.outputs.ghcr_image }}"
+          echo "Verified setup image is pullable: ${{ steps.versions.outputs.ghcr_image }}"

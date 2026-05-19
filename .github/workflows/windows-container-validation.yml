@@ -35,12 +35,14 @@ jobs:
           python3 scripts/install/setup_versions.py >/tmp/setup-versions.resolved.json
           python3 - <<'PY'
           import json
+          import os
           from pathlib import Path
 
           setup = json.loads(Path("/tmp/setup-versions.resolved.json").read_text(encoding="utf-8"))
           config = json.loads(Path("/tmp/shotwright-config.resolved.json").read_text(encoding="utf-8"))
 
-          expected_prefix = "ghcr.io/machinepulse-ai/shotwright/after-effects-setup:"
+          owner = os.environ["GITHUB_REPOSITORY_OWNER"].lower()
+          expected_prefix = f"ghcr.io/{owner}/shotwright/after-effects-setup:"
           if not setup["ghcr_image"].startswith(expected_prefix):
               raise SystemExit(f"Unexpected setup image: {setup['ghcr_image']}")
           if setup["platform"] != "win64":
@@ -115,7 +117,8 @@ jobs:
         run: |
           $sourceImage = '${{ steps.config.outputs.runtime_base_image }}'
           $sourceTag = $sourceImage.Split(':')[-1]
-          $cacheImage = "ghcr.io/machinepulse-ai/shotwright/base_image:$sourceTag"
+          $owner = '${{ github.repository_owner }}'.ToLowerInvariant()
+          $cacheImage = "ghcr.io/$owner/shotwright/base_image:$sourceTag"
           $resolvedImage = $sourceImage
           $cacheHit = $false
 
